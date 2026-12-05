@@ -106,6 +106,6 @@ target_compile_definitions("ayatana-indicator-application-service" PUBLIC DATADI
 target_compile_definitions("ayatana-indicator-application-service" PUBLIC G_LOG_DOMAIN="ayatana-indicator-application-service")
 target_include_directories("ayatana-indicator-application-service" PUBLIC ${PROJECT_DEPS_INCLUDE_DIRS})
 target_include_directories("ayatana-indicator-application-service" PUBLIC ${CMAKE_CURRENT_BINARY_DIR})
-target_link_libraries("ayatana-indicator-application-service" ${PROJECT_DEPS_LIBRARIES})
+target_link_libraries("ayatana-indicator-application-service" ${PROJECT_DEPS_LIBRARIES} PkgConfig::PIXBUF)
 add_dependencies("ayatana-indicator-application-service" "ayatana-application")
 install(TARGETS "ayatana-indicator-application-service" RUNTIME DESTINATION "${CMAKE_INSTALL_FULL_LIBEXECDIR}/ayatana-indicator-application")

@@ -7,6 +7,7 @@
  - glib-2.0 (>= 2.58)
  - ayatana-indicator3-0.4 (>= 0.6.2)
  - gtk+-3.0 (>= 3.24)
+ - gdk-pixbuf-2.0
  - ayatana-appindicator-glib
  - dbus-glib-1 (>=0.110)
  - dbusmenu-gtk3-0.4
@@ -28,6 +29,9 @@ make
 sudo make install
 ```
 ## For testers - unit tests only
+
+The StatusNotifierItem integration test additionally needs `dbus-run-session`,
+Python 3 with `dbus` and `gi`, and the GdkPixbuf 2.0 introspection data.
 
 ```
 cd ayatana-indicator-application-X.Y.Z

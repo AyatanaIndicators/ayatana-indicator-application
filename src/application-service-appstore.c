@@ -29,6 +29,9 @@ with this program.  If not, see <http://www.gnu.org/licenses/>.
 #include <libayatana-indicator/indicator-object.h>
 #include <libayatana-appindicator-glib/ayatana-appindicator.h>
 #include <libayatana-appindicator-glib/ayatana-appindicator-enum-types.h>
+#include <gdk-pixbuf/gdk-pixbuf.h>
+#include <glib/gstdio.h>
+#include <unistd.h>
 #include "application-service-appstore.h"
 #include "ayatana-application-service-marshal.h"
 #include "dbus-shared.h"
@@ -45,8 +48,10 @@ static void props_cb (GObject * object, GAsyncResult * res, gpointer user_data);
 #define NOTIFICATION_ITEM_PROP_CATEGORY              "Category"
 #define NOTIFICATION_ITEM_PROP_STATUS                "Status"
 #define NOTIFICATION_ITEM_PROP_ICON_NAME             "IconName"
+#define NOTIFICATION_ITEM_PROP_ICON_PIXMAP           "IconPixmap"
 #define NOTIFICATION_ITEM_PROP_ICON_DESC             "IconAccessibleDesc"
 #define NOTIFICATION_ITEM_PROP_AICON_NAME            "AttentionIconName"
+#define NOTIFICATION_ITEM_PROP_AICON_PIXMAP          "AttentionIconPixmap"
 #define NOTIFICATION_ITEM_PROP_AICON_DESC            "AttentionAccessibleDesc"
 #define NOTIFICATION_ITEM_PROP_ICON_THEME_PATH       "IconThemePath"
 #define NOTIFICATION_ITEM_PROP_MENU                  "Menu"
@@ -74,6 +79,7 @@ typedef struct {
     guint dbus_registration;
     GList * applications;
     GHashTable * ordering_overrides;
+    gchar * icon_directory;
 } ApplicationServiceAppstorePrivate;
 
 typedef enum {
@@ -82,6 +88,11 @@ typedef enum {
 } visible_state_t;
 
 #define STATE2STRING(x)  ((x) == VISIBLE_STATE_HIDDEN ? "hidden" : "visible")
+
+typedef struct {
+    gchar * path;
+    gchar * fingerprint;
+} IconFile;
 
 typedef struct _Application Application;
 struct _Application {
@@ -98,8 +109,10 @@ struct _Application {
     gboolean validated; /* Whether we've gotten all the parameters and they look good. */
     AppIndicatorStatus status;
     gchar * icon;
+    IconFile icon_file;
     gchar * icon_desc;
     gchar * aicon;
+    IconFile attention_icon_file;
     gchar * aicon_desc;
     gchar * menu;
     gchar * icon_theme_path;
@@ -356,6 +369,11 @@ application_service_appstore_finalize (GObject *object)
         priv->ordering_overrides = NULL;
     }
 
+    if (priv->icon_directory != NULL) {
+        g_rmdir(priv->icon_directory);
+        g_free(priv->icon_directory);
+    }
+
     G_OBJECT_CLASS (application_service_appstore_parent_class)->finalize (object);
     return;
 }
@@ -416,6 +434,101 @@ load_override_file (GHashTable * hash, const gchar * filename)
     return;
 }
 
+static void
+clear_icon_file (IconFile * icon)
+{
+    if (icon->path != NULL)
+        g_unlink(icon->path);
+    g_clear_pointer(&icon->path, g_free);
+    g_clear_pointer(&icon->fingerprint, g_free);
+}
+
+/* The panel already accepts absolute filenames as icons. Give it a PNG
+   when the notifier sends ARGB bytes instead of an icon name. */
+static gchar *
+resolve_icon (Application * app, GVariant * name, GVariant * pixmaps, IconFile * file)
+{
+    const gchar * named = name != NULL && g_variant_is_of_type(name, G_VARIANT_TYPE_STRING)
+                         ? g_variant_get_string(name, NULL) : "";
+    if (named[0] != '\0' && (!g_path_is_absolute(named) || g_file_test(named, G_FILE_TEST_IS_REGULAR))) {
+        clear_icon_file(file);
+        return g_strdup(named);
+    }
+
+    g_autoptr(GVariant) pixels = NULL;
+    gint width = 0, height = 0;
+    if (pixmaps != NULL && g_variant_is_of_type(pixmaps, G_VARIANT_TYPE("a(iiay)"))) {
+        GVariantIter iter;
+        gint w, h;
+        GVariant * array;
+        g_variant_iter_init(&iter, pixmaps);
+        while (g_variant_iter_next(&iter, "(ii@ay)", &w, &h, &array)) {
+            if (w > 0 && h > 0 && w <= 512 && h <= 512 &&
+                w * h > width * height && g_variant_n_children(array) == (gsize)(w * h * 4)) {
+                g_clear_pointer(&pixels, g_variant_unref);
+                pixels = array;
+                width = w;
+                height = h;
+            } else {
+                g_variant_unref(array);
+            }
+        }
+    }
+    if (pixels == NULL) {
+        clear_icon_file(file);
+        return g_strdup("");
+    }
+
+    gsize size;
+    const guchar * argb = g_variant_get_fixed_array(pixels, &size, sizeof(guchar));
+    g_autofree gchar * digest = g_compute_checksum_for_data(G_CHECKSUM_SHA256, argb, size);
+    g_autofree gchar * fingerprint = g_strdup_printf("%dx%d:%s", width, height, digest);
+    if (g_strcmp0(file->fingerprint, fingerprint) == 0)
+        return g_strdup(file->path);
+
+    ApplicationServiceAppstorePrivate * priv = application_service_appstore_get_instance_private(app->appstore);
+    if (priv->icon_directory == NULL) {
+        g_autofree gchar * directory = g_build_filename(g_get_user_runtime_dir(), "ayatana-indicator-icons-XXXXXX", NULL);
+        if (g_mkdtemp(directory) == NULL) {
+            g_warning("Unable to create the indicator icon directory");
+            return g_strdup(file->path != NULL ? file->path : "");
+        }
+        priv->icon_directory = g_steal_pointer(&directory);
+    }
+
+    g_autoptr(GdkPixbuf) image = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, width, height);
+    guchar * rgba = gdk_pixbuf_get_pixels(image);
+    gint stride = gdk_pixbuf_get_rowstride(image);
+    for (gint y = 0; y < height; y++) {
+        guchar * row = rgba + y * stride;
+        for (gint x = 0; x < width; x++, row += 4, argb += 4) {
+            row[0] = argb[1];
+            row[1] = argb[2];
+            row[2] = argb[3];
+            row[3] = argb[0];
+        }
+    }
+
+    g_autofree gchar * path = g_build_filename(priv->icon_directory, "image-XXXXXX", NULL);
+    gint fd = g_mkstemp(path);
+    if (fd < 0) {
+        g_warning("Unable to create an indicator icon file");
+        return g_strdup(file->path != NULL ? file->path : "");
+    }
+    close(fd);
+    g_autoptr(GError) error = NULL;
+    if (!gdk_pixbuf_save(image, path, "png", &error, NULL)) {
+        g_warning("Unable to save an indicator icon: %s", error->message);
+        g_unlink(path);
+        return g_strdup(file->path != NULL ? file->path : "");
+    }
+
+    clear_icon_file(file);
+    file->path = g_steal_pointer(&path);
+    file->fingerprint = g_steal_pointer(&fingerprint);
+    return g_strdup(file->path);
+}
+
 /* Return from getting the properties from the item.  We're looking at those
    and making sure we have everything that we need.  If we do, then we'll
    move on up to sending this onto the indicator. */
@@ -433,6 +546,8 @@ got_all_properties (GObject * source_object, GAsyncResult * res,
              * icon_theme_path = NULL, * index = NULL, * label = NULL,
              * guide = NULL, * title = NULL;
     GVariant *pTooltip = NULL;
+    g_autoptr(GVariant) icon_pixmap = NULL;
+    g_autoptr(GVariant) attention_pixmap = NULL;
 
     GVariant * properties = g_dbus_proxy_call_finish(G_DBUS_PROXY(source_object), res, &error);
 
@@ -472,10 +587,14 @@ got_all_properties (GObject * source_object, GAsyncResult * res,
             status = g_variant_ref(value);
         } else if (g_strcmp0(name, NOTIFICATION_ITEM_PROP_ICON_NAME) == 0) {
             icon_name = g_variant_ref(value);
+        } else if (g_strcmp0(name, NOTIFICATION_ITEM_PROP_ICON_PIXMAP) == 0) {
+            icon_pixmap = g_variant_ref(value);
         } else if (g_strcmp0(name, NOTIFICATION_ITEM_PROP_ICON_DESC) == 0) {
             icon_desc = g_variant_ref(value);
         } else if (g_strcmp0(name, NOTIFICATION_ITEM_PROP_AICON_NAME) == 0) {
             aicon_name = g_variant_ref(value);
+        } else if (g_strcmp0(name, NOTIFICATION_ITEM_PROP_AICON_PIXMAP) == 0) {
+            attention_pixmap = g_variant_ref(value);
         } else if (g_strcmp0(name, NOTIFICATION_ITEM_PROP_AICON_DESC) == 0) {
             aicon_desc = g_variant_ref(value);
         } else if (g_strcmp0(name, NOTIFICATION_ITEM_PROP_ICON_THEME_PATH) == 0) {
@@ -498,8 +617,8 @@ got_all_properties (GObject * source_object, GAsyncResult * res,
     g_variant_iter_free (iter);
     g_variant_unref(properties);
 
-    if (menu == NULL || id == NULL || category == NULL || status == NULL ||
-        icon_name == NULL) {
+    if (id == NULL || category == NULL || status == NULL ||
+        (icon_name == NULL && icon_pixmap == NULL && aicon_name == NULL && attention_pixmap == NULL)) {
         g_warning("Notification Item on object %s of %s doesn't have enough properties.", app->dbus_object, app->dbus_name);
         if (!app->validated)
             application_free(app);
@@ -518,8 +637,9 @@ got_all_properties (GObject * source_object, GAsyncResult * res,
         app->id = g_variant_dup_string(id, NULL);
         app->category = g_variant_dup_string(category, NULL);
         app->status = string_to_status(g_variant_get_string(status, NULL));
-        app->icon = g_variant_dup_string(icon_name, NULL);
-        app->menu = g_variant_dup_string(menu, NULL);
+        app->icon = resolve_icon(app, icon_name, icon_pixmap, &app->icon_file);
+        app->menu = menu != NULL && g_variant_is_of_type(menu, G_VARIANT_TYPE_OBJECT_PATH)
+                    ? g_variant_dup_string(menu, NULL) : g_strdup("/");
 
         /* Now the optional properties */
 
@@ -532,11 +652,7 @@ got_all_properties (GObject * source_object, GAsyncResult * res,
         }
 
         g_free(app->aicon);
-        if (aicon_name != NULL) {
-            app->aicon = g_variant_dup_string(aicon_name, NULL);
-        } else {
-            app->aicon = g_strdup("");
-        }
+        app->aicon = resolve_icon(app, aicon_name, attention_pixmap, &app->attention_icon_file);
 
         g_free(app->aicon_desc);
         if (aicon_desc != NULL) {
@@ -808,6 +924,8 @@ application_free (Application * app)
     g_free (app->sTooltipIcon);
     g_free (app->sTooltipTitle);
     g_free (app->sTooltipDescription);
+    clear_icon_file(&app->icon_file);
+    clear_icon_file(&app->attention_icon_file);
     g_free(app);
     return;
 }
@@ -864,6 +982,20 @@ emit_signal (ApplicationServiceAppstore * appstore, const gchar * name,
     return;
 }
 
+static void
+display_icon (Application * app, const gchar ** icon, const gchar ** description)
+{
+    if (app->status == APP_INDICATOR_STATUS_ATTENTION && app->aicon != NULL && app->aicon[0] != '\0') {
+        *icon = app->aicon;
+        *description = app->aicon_desc != NULL && app->aicon_desc[0] != '\0' ? app->aicon_desc : app->icon_desc;
+    } else {
+        *icon = app->icon != NULL && app->icon[0] != '\0' ? app->icon : "application-x-executable";
+        *description = app->icon_desc;
+    }
+    if (*description == NULL)
+        *description = "";
+}
+
 /* Change the status of the application.  If we're going passive
    it removes it from the panel.  If we're coming online, then
    it add it to the panel.  Otherwise it changes the icon. */
@@ -905,16 +1037,9 @@ apply_status (Application * app)
                      g_variant_new ("(i)", position));
     } else {
         /* Figure out which icon we should be using */
-        gchar * newicon = app->icon;
-        gchar * newdesc = app->icon_desc;
-        if (app->status == APP_INDICATOR_STATUS_ATTENTION && app->aicon != NULL && app->aicon[0] != '\0') {
-            newicon = app->aicon;
-            newdesc = app->aicon_desc;
-        }
-
-        if (newdesc == NULL) {
-            newdesc = "";
-        }
+        const gchar * newicon;
+        const gchar * newdesc;
+        display_icon(app, &newicon, &newdesc);
 
         /* Determine whether we're already shown or not */
         if (app->visible_state == VISIBLE_STATE_HIDDEN) {
@@ -1108,6 +1233,13 @@ name_changed (GDBusConnection * connection, const gchar * sender_name,
     g_free(new_name);
 }
 
+/* Modern notifiers can use D-Bus PropertiesChanged instead of NewIcon. */
+static void
+app_properties_changed (GDBusProxy * proxy, GVariant * changed, const gchar * const * invalidated, gpointer user_data)
+{
+    get_all_properties(user_data);
+}
+
 /* Callback from trying to create the proxy for the app. */
 static void
 dbus_proxy_cb (GObject * object, GAsyncResult * res, gpointer user_data)
@@ -1154,6 +1286,7 @@ dbus_proxy_cb (GObject * object, GAsyncResult * res, gpointer user_data)
                                        NULL);
 
     g_signal_connect(proxy, "g-signal", G_CALLBACK(app_receive_signal), app);
+    g_signal_connect(proxy, "g-properties-changed", G_CALLBACK(app_properties_changed), app);
 
     app->props_cancel = g_cancellable_new();
     g_dbus_proxy_new(g_dbus_proxy_get_connection(proxy),
@@ -1363,11 +1496,14 @@ get_applications (ApplicationServiceAppstore * appstore)
                 continue;
             }
 
-            g_variant_builder_add (&builder, "(sisosssssssss)", app->icon,
+            const gchar * icon;
+            const gchar * description;
+            display_icon(app, &icon, &description);
+            g_variant_builder_add (&builder, "(sisosssssssss)", icon,
                                    position++, app->dbus_name, app->menu,
                                    app->icon_theme_path, app->label,
                                    app->guide,
-                                   (app->icon_desc != NULL) ? app->icon_desc : "",
+                                   description,
                                    app->id, app->title, app->sTooltipIcon != NULL ? app->sTooltipIcon : "", app->sTooltipTitle != NULL ? app->sTooltipTitle : "", app->sTooltipDescription != NULL ? app->sTooltipDescription : "");
         }
 

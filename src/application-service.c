@@ -22,6 +22,7 @@ with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 
 #include <gio/gio.h>
+#include <glib-unix.h>
 #include "application-service-appstore.h"
 #include "application-service-watcher.h"
 #include "dbus-shared.h"
@@ -32,6 +33,13 @@ static GMainLoop * mainloop = NULL;
 static ApplicationServiceAppstore * appstore = NULL;
 /* Interface for applications */
 static ApplicationServiceWatcher * watcher = NULL;
+
+static gboolean
+stop_mainloop (gpointer user_data)
+{
+	g_main_loop_quit(mainloop);
+	return G_SOURCE_CONTINUE;
+}
 
 /* Make sure we can set up all our objects before we get the name */
 static void
@@ -76,7 +84,11 @@ main (int argc, char ** argv)
 
 	/* Building and executing our main loop */
 	mainloop = g_main_loop_new(NULL, FALSE);
+	guint term = g_unix_signal_add(SIGTERM, stop_mainloop, NULL);
+	guint interrupt = g_unix_signal_add(SIGINT, stop_mainloop, NULL);
 	g_main_loop_run(mainloop);
+	g_source_remove(term);
+	g_source_remove(interrupt);
 
 	g_debug("Finishing Main Loop");
 
@@ -84,8 +96,8 @@ main (int argc, char ** argv)
 
 	/* Unref'ing all the objects */
 	g_main_loop_unref(mainloop);
-	g_object_unref(G_OBJECT(watcher));
-	g_object_unref(G_OBJECT(appstore));
+	g_clear_object(&watcher);
+	g_clear_object(&appstore);
 
 	return 0;
 }
