@@ -33,6 +33,7 @@ endif()
 set(CMAKE_BUILD_TYPE "Release")
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(PROJECT_DEPS REQUIRED glib-2.0>=2.58 ayatana-indicator3-0.4>=0.6.2 gtk+-3.0>=3.24 dbus-glib-1>=0.110 dbusmenu-gtk3-0.4 ayatana-appindicator-glib)
+pkg_check_modules(PIXBUF REQUIRED IMPORTED_TARGET gdk-pixbuf-2.0)
 
 # Set global variables
 
@@ -48,6 +49,16 @@ add_subdirectory(src)
 if (ENABLE_TESTS)
     include(CTest)
     enable_testing()
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    find_program(DBUS_RUN_SESSION dbus-run-session)
+    if (NOT DBUS_RUN_SESSION)
+        message(FATAL_ERROR "dbus-run-session is required for the StatusNotifierItem test")
+    endif()
+    add_test(NAME status-notifier-pixmap
+        COMMAND "${DBUS_RUN_SESSION}" -- "${Python3_EXECUTABLE}"
+            "${PROJECT_SOURCE_DIR}/tests/status-notifier-pixmap.py"
+            "$<TARGET_FILE:ayatana-indicator-application-service>")
+    set_tests_properties(status-notifier-pixmap PROPERTIES TIMEOUT 30)
 endif()
 
 # Display config info
